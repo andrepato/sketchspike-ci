@@ -4,3 +4,4 @@ xtool/
 *.dSYM/
 signing-assets/
 .DS_Store
+.github/

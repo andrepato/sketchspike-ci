@@ -162,7 +162,7 @@ struct SketchCardView: View {
                         .font(.footnote)
                     Spacer()
                     Button("Stop") {
-                        viewModel.cancelLyrics(source: .userStopButton)
+                        viewModel.cancelLyrics(source: .userCancelCreate)
                     }
                     .font(.footnote)
                 }
@@ -206,7 +206,7 @@ struct SketchCardView: View {
                     .font(.footnote)
                 Spacer()
                 Button("Stop") {
-                    viewModel.cancelRender(source: .userStopButton)
+                    viewModel.cancelRender(source: .userCancelCreate)
                 }
                 .font(.footnote)
             }

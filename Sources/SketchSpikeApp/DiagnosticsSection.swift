@@ -63,9 +63,9 @@ struct DiagnosticsSection: View {
                 Button {
                     shareItem = ShareItem(
                         url: entry.url,
-                        subject: "SketchSpike \(entry.displayName)")
+                        subject: "SketchSpike \(entry.label)")
                 } label: {
-                    Label("Share \(entry.displayName)", systemImage: "square.and.arrow.up")
+                    Label("Share \(entry.label)", systemImage: "square.and.arrow.up")
                 }
             }
         }
