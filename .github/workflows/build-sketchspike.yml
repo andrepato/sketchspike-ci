@@ -1,0 +1,116 @@
+# SketchSpike — macOS CI build (xtool + ACE-Step/MLX engine)
+#
+# Adapted from SongSpike's build-songspike.yml: the app + engine
+# cannot finish building on the Linux VM (mlx-swift's .metal
+# shaders need Apple's macOS-only `metal` tool). This workflow
+# produces an UNSIGNED SketchSpike.app artifact; signing + upload
+# stay on the local pipeline (signing/prepare_sketch.py + zsign +
+# upload_sketch.py).
+#
+# Difference from SongSpike: the icon catalog is compiled HERE
+# (actool step) instead of in a hijacked side run — the artifact
+# carries signing-assets/Assets.car + partial-info.plist for the
+# local prepare script.
+
+name: Build SketchSpike (macOS)
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [main]
+
+jobs:
+  build:
+    runs-on: macos-26 # pinned; ships Xcode 27 / iOS 27 SDK line
+
+    steps:
+      - name: Check out
+        uses: actions/checkout@v4
+
+      - name: Select Xcode
+        run: |
+          sudo xcode-select -s /Applications/Xcode.app/Contents/Developer
+          xcodebuild -version
+          swift --version
+
+      - name: Install xtool
+        run: brew install xtool-org/tap/xtool
+
+      - name: Build app (xtool, engine linked, release)
+        env:
+          SKETCHSPIKE_WITH_ACE: "1"
+        run: |
+          set -euo pipefail
+          bash ci/xtool-build.sh -c release
+          ls -la xtool/
+          test -d xtool/SketchSpikeApp.app
+
+      - name: Compile icon catalog (actool)
+        run: |
+          set -euo pipefail
+          mkdir -p signing-assets
+          xcrun actool Sources/SketchSpikeApp/Assets.xcassets \
+            --compile signing-assets \
+            --platform iphoneos \
+            --minimum-deployment-target 26.0 \
+            --app-icon AppIcon \
+            --output-partial-info-plist signing-assets/partial-info.plist
+          test -f signing-assets/Assets.car
+          ls -la signing-assets/
+
+      - name: Assemble SketchSpike.app (executable rename + Info.plist)
+        run: |
+          set -euo pipefail
+          rm -rf SketchSpike.app
+          cp -r xtool/SketchSpikeApp.app SketchSpike.app
+          if [ -f SketchSpike.app/SketchSpikeApp ]; then
+            mv SketchSpike.app/SketchSpikeApp SketchSpike.app/SketchSpike
+            chmod 755 SketchSpike.app/SketchSpike
+          fi
+          cp Info.plist SketchSpike.app/Info.plist
+          # xtool's fabricated .app does not copy SwiftPM resource
+          # bundles — stage MLX's Cmlx bundle (holds default.metallib)
+          # from the build products; if xtool's output lacks it,
+          # build with SwiftPM directly.
+          BUNDLE=$(find . -name "mlx-swift_Cmlx.bundle" -type d | head -1)
+          if [ -z "$BUNDLE" ]; then
+            SKETCHSPIKE_WITH_ACE=1 swift build --build-system swiftbuild --triple arm64-apple-ios26.0 --sdk "$(xcrun --sdk iphoneos --show-sdk-path)" -c release
+            BUNDLE=$(find .build/out -name "mlx-swift_Cmlx.bundle" -type d | head -1)
+          fi
+          test -d "$BUNDLE" || { echo "ERROR: mlx-swift_Cmlx.bundle not found in build products"; exit 1; }
+          cp -R "$BUNDLE" SketchSpike.app/
+          # The engine's Metal library must be inside the bundle —
+          # MLX fails at first GPU use without it. Fail loudly.
+          find SketchSpike.app -name "*.metallib" -o -name "*Cmlx*.bundle" | grep -q . \
+            || { echo "ERROR: no metallib / Cmlx resource bundle in SketchSpike.app"; find SketchSpike.app | head -50; exit 1; }
+          ls -la SketchSpike.app
+
+      - name: Assert bundle (arm64, bundle ID, engine symbols)
+        run: |
+          set -euo pipefail
+          ARCHS=$(lipo -archs SketchSpike.app/SketchSpike)
+          echo "Binary archs: $ARCHS"
+          test "$ARCHS" = "arm64"
+          BUNDLE_ID=$(plutil -extract CFBundleIdentifier raw SketchSpike.app/Info.plist)
+          echo "Bundle ID: $BUNDLE_ID"
+          test "$BUNDLE_ID" = "com.andrepato.sketchspike"
+          strings -a SketchSpike.app/SketchSpike > /tmp/sketchspike-strings.txt
+          grep -q "ACEStepPipeline" /tmp/sketchspike-strings.txt \
+            || { echo "ERROR: engine symbols missing — engine not linked"; exit 1; }
+          du -sh SketchSpike.app
+
+      - name: Collect dSYM
+        run: |
+          DSYM="$(find . -name '*.app.dSYM' | head -1)"
+          if [ -n "$DSYM" ]; then cp -R "$DSYM" ./SketchSpike.app.dSYM; else echo "::warning::No .dSYM emitted by this build - artifact will not include symbols"; fi
+
+      - name: Upload unsigned .app artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: SketchSpike-app-unsigned
+          path: |
+            SketchSpike.app
+            SketchSpike.app.dSYM
+            signing-assets/Assets.car
+            signing-assets/partial-info.plist
+          retention-days: 30
