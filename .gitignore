@@ -1,0 +1,6 @@
+.build/
+xtool/
+*.app/
+*.dSYM/
+signing-assets/
+.DS_Store
