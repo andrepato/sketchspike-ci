@@ -84,8 +84,15 @@ enum GenerationVisibility {
 
     /// Called by the view model when the system grant expires:
     /// the render must stop cleanly rather than submit GPU work
-    /// into a revoked grant.
-    static var onExpiration: (@Sendable () -> Void)?
+    /// into a revoked grant. Storage follows the same
+    /// lock-guarded nonisolated(unsafe) pattern as `box` above —
+    /// set from the view model, read from the expiration handler
+    /// on the scheduler's queue.
+    private nonisolated(unsafe) static var onExpirationStorage: (@Sendable () -> Void)?
+    static var onExpiration: (@Sendable () -> Void)? {
+        get { lock.withLock { onExpirationStorage } }
+        set { lock.withLock { onExpirationStorage = newValue } }
+    }
 
     /// True while the system has delivered a live task for the
     /// current render — the view model's background-stop logic
