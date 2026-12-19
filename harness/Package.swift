@@ -12,7 +12,9 @@ import PackageDescription
 /// as stage 0 or the build falls back to a 3-bit draft.
 let package = Package(
     name: "ace-harness",
-    platforms: [.macOS(.v14)],
+    // The vendored engine declares macOS 26 (its upstream
+    // floor) — the harness must match it; CI runs on macos-26.
+    platforms: [.macOS(.v26)],
     dependencies: [
         .package(path: "../vendor/mlx-ace-step-swift"),
     ],
