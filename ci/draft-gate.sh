@@ -65,11 +65,20 @@ echo "[draft-gate] building harness"
 # a bare CLI executable has no bundle of its own, so stage the
 # bundle (and the metallib itself) next to the binary — the
 # same staging the app build performs into the .app.
+echo "[draft-gate] build products (bundles / metallib):"
+find harness/.build \( -name "*.bundle" -o -name "*.metallib" \) -maxdepth 6 2>/dev/null | head -20
+ls harness/.build/release/ | head -20
 CMLX_BUNDLE=$(find harness/.build -name "mlx-swift_Cmlx.bundle" -type d | head -1)
-test -d "$CMLX_BUNDLE" || { echo "[draft-gate] ERROR: mlx-swift_Cmlx.bundle not found"; exit 1; }
-cp -R "$CMLX_BUNDLE" harness/.build/release/
-METALLIB=$(find "$CMLX_BUNDLE" -name "default.metallib" | head -1)
-test -n "$METALLIB" && cp "$METALLIB" harness/.build/release/
+if [ -z "$CMLX_BUNDLE" ]; then
+    # Fall back to wherever the metallib actually landed.
+    METALLIB=$(find harness/.build -name "default.metallib" | head -1)
+    test -n "$METALLIB" || { echo "[draft-gate] ERROR: no Cmlx bundle and no default.metallib in build products"; exit 1; }
+    cp "$METALLIB" harness/.build/release/
+else
+    cp -R "$CMLX_BUNDLE" harness/.build/release/
+    METALLIB=$(find "$CMLX_BUNDLE" -name "default.metallib" | head -1)
+    test -n "$METALLIB" && cp "$METALLIB" harness/.build/release/
+fi
 ls -la harness/.build/release/ | head
 
 echo "[draft-gate] rendering the Exp 01 fixture at draft quality (bits=2)"
