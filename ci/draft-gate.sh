@@ -59,30 +59,31 @@ echo "[draft-gate] models staged:"
 du -sh "$MODELS"/*
 
 echo "[draft-gate] building harness"
-(cd harness && swift build -c release 2>&1 | tail -5)
+# The SwiftBuild build system is REQUIRED: it is what produces
+# mlx-swift's Cmlx resource bundle with default.metallib (the
+# PrepareMetalShaders rule) — a plain native `swift build`
+# links fine but ships no metallib, and MLX dies at first GPU
+# use ("Failed to load the default metallib", gate runs 2–4).
+# The app build's own fallback uses the same build system.
+(cd harness && swift build --build-system swiftbuild -c release 2>&1 | tail -5)
 
-# MLX loads default.metallib from the Cmlx resource bundle;
-# a bare CLI executable has no bundle of its own, so stage the
-# bundle (and the metallib itself) next to the binary — the
-# same staging the app build performs into the .app.
-echo "[draft-gate] build products (bundles / metallib):"
-find harness/.build \( -name "*.bundle" -o -name "*.metallib" \) -maxdepth 6 2>/dev/null | head -20
-ls harness/.build/release/ | head -20
+HARNESS_BIN=$(find harness/.build -name "ace-harness" -type f -perm -111 | head -1)
+test -n "$HARNESS_BIN" || { echo "[draft-gate] ERROR: ace-harness binary not found"; exit 1; }
+echo "[draft-gate] harness binary: $HARNESS_BIN"
+# MLX loads default.metallib from the Cmlx resource bundle
+# (SWIFTPM_BUNDLE=mlx-swift_Cmlx, METAL_PATH=default.metallib);
+# stage the bundle next to the binary if it isn't already.
 CMLX_BUNDLE=$(find harness/.build -name "mlx-swift_Cmlx.bundle" -type d | head -1)
-if [ -z "$CMLX_BUNDLE" ]; then
-    # Fall back to wherever the metallib actually landed.
-    METALLIB=$(find harness/.build -name "default.metallib" | head -1)
-    test -n "$METALLIB" || { echo "[draft-gate] ERROR: no Cmlx bundle and no default.metallib in build products"; exit 1; }
-    cp "$METALLIB" harness/.build/release/
-else
-    cp -R "$CMLX_BUNDLE" harness/.build/release/
-    METALLIB=$(find "$CMLX_BUNDLE" -name "default.metallib" | head -1)
-    test -n "$METALLIB" && cp "$METALLIB" harness/.build/release/
+test -d "$CMLX_BUNDLE" || { echo "[draft-gate] ERROR: mlx-swift_Cmlx.bundle not found in products"; find harness/.build -name "*.metallib" | head; exit 1; }
+echo "[draft-gate] Cmlx bundle: $CMLX_BUNDLE"
+BIN_DIR=$(dirname "$HARNESS_BIN")
+if [ ! -d "$BIN_DIR/mlx-swift_Cmlx.bundle" ]; then
+    cp -R "$CMLX_BUNDLE" "$BIN_DIR/"
 fi
-ls -la harness/.build/release/ | head
+ls "$BIN_DIR/mlx-swift_Cmlx.bundle"
 
 echo "[draft-gate] rendering the Exp 01 fixture at draft quality (bits=2)"
-harness/.build/release/ace-harness "$MODELS" "$OUT/gate-render.wav" 2 \
+"$HARNESS_BIN" "$MODELS" "$OUT/gate-render.wav" 2 \
     2>&1 | tee "$OUT/gate-render.log"
 test -s "$OUT/gate-render.wav"
 ls -la "$OUT"
