@@ -65,7 +65,11 @@ echo "[draft-gate] building harness"
 # links fine but ships no metallib, and MLX dies at first GPU
 # use ("Failed to load the default metallib", gate runs 2–4).
 # The app build's own fallback uses the same build system.
-(cd harness && swift build --build-system swiftbuild -c release 2>&1 | tail -5)
+# arm64 only: the runner is arm64, and the first SwiftBuild
+# attempt died inside a whole-module -O frontend invocation
+# while building BOTH archs (no diagnostics — a killed/crashed
+# frontend); one arch halves that load.
+(cd harness && swift build --build-system swiftbuild --arch arm64 -c release 2>&1 | tail -5)
 
 HARNESS_BIN=$(find harness/.build -name "ace-harness" -type f -perm -111 | head -1)
 test -n "$HARNESS_BIN" || { echo "[draft-gate] ERROR: ace-harness binary not found"; exit 1; }
