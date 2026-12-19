@@ -152,6 +152,7 @@ final class SketchViewModel: ObservableObject {
                 self.bundleSnapshot = snapshot
                 self.refreshLadder()
                 self.refreshFreeSpace()
+                self.maybeStartGemma()
             }
         }
         GemmaDownloader.shared.onSnapshot = { [weak self] snapshot in
@@ -168,9 +169,31 @@ final class SketchViewModel: ObservableObject {
         GemmaDownloader.shared.restore()
     }
 
+    /// Build 2: Gemma's start is gated on stage 0 — while both
+    /// are pending, stage 0 takes the bandwidth, because it
+    /// unlocks the headline capability (the first full-song
+    /// render). The gate opens the moment a render quality
+    /// exists on disk; start() is idempotent, so re-calling is
+    /// free. The single-set tier (int8) has no stage 0 distinct
+    /// from the full set, so Gemma starts with the bundles
+    /// there, exactly as Build 1 behaved.
+    private var gemmaStartGateOpen: Bool {
+        tier == .int8 || ModelBundles.renderQuality(for: tier) != nil
+    }
+
     private func startDelivery() {
         ModelDownloader.shared.start(tier: tier)
         ModelDownloader.shared.repairScan(tier: tier)
+        if gemmaStartGateOpen {
+            GemmaDownloader.shared.start()
+        }
+    }
+
+    /// Called on every bundle snapshot: the moment stage 0
+    /// lands, Gemma's gate opens (its download then proceeds in
+    /// parallel with stage 1).
+    private func maybeStartGemma() {
+        guard deliveryStarted, gemmaStartGateOpen else { return }
         GemmaDownloader.shared.start()
     }
 
@@ -178,7 +201,9 @@ final class SketchViewModel: ObservableObject {
         ladder = LadderReducer.resolve(
             deliveryStarted: deliveryStarted,
             gemma: Self.sourceState(from: gemmaSnapshot),
-            bundles: Self.sourceState(from: bundleSnapshot, tier: tier))
+            stage0: Self.stage0State(from: bundleSnapshot, tier: tier),
+            stage1: Self.stage1State(from: bundleSnapshot, tier: tier),
+            quality: ModelBundles.renderQuality(for: tier))
     }
 
     private static func sourceState(from snapshot: GemmaDownloadSnapshot) -> LadderReducer.SourceState {
@@ -201,7 +226,9 @@ final class SketchViewModel: ObservableObject {
         }
     }
 
-    private static func sourceState(from snapshot: DownloadSnapshot, tier: PlannerTier) -> LadderReducer.SourceState {
+    /// Build 1's aggregate mapping — still the int8 tier's
+    /// stage-0 input (its single set IS the rung's progress).
+    private static func aggregateState(from snapshot: DownloadSnapshot, tier: PlannerTier) -> LadderReducer.SourceState {
         switch snapshot.status {
         case .complete:
             return .complete
@@ -222,6 +249,64 @@ final class SketchViewModel: ObservableObject {
                 downloaded: snapshot.bytesDownloaded,
                 total: snapshot.bytesTotal,
                 rate: nil, verifying: false)
+        case .idle:
+            return ModelBundles.isTierReady(tier) ? .complete : .notStarted
+        }
+    }
+
+    /// Build 2: stage 0's state for the ladder — settled-ness is
+    /// checked FIRST (disk truth + the plan's stage aggregate),
+    /// so a stage-1 failure or space block can never re-lock a
+    /// rung stage 0 already unlocked.
+    private static func stage0State(from snapshot: DownloadSnapshot, tier: PlannerTier) -> LadderReducer.SourceState {
+        if tier == .int8 { return aggregateState(from: snapshot, tier: tier) }
+        if ModelBundles.isDraftReady(tier) || snapshot.stage0Settled {
+            return .complete
+        }
+        switch snapshot.status {
+        case .complete:
+            return .complete
+        case .failed(let why):
+            return .failed(why)
+        case .insufficientSpace(let needed, let available):
+            return .failed("needs \(formatBytes(needed)) free, only \(formatBytes(available)) available")
+        case .downloading, .paused:
+            let total = snapshot.stage0BytesTotal
+            let done = snapshot.stage0BytesDownloaded
+            return .active(
+                fraction: total > 0 ? Double(done) / Double(total) : snapshot.overallFraction,
+                downloaded: done,
+                total: total > 0 ? total : snapshot.bytesTotal,
+                rate: snapshot.status == .downloading && snapshot.liveBytesPerSecond > 0
+                    ? snapshot.liveBytesPerSecond : nil,
+                verifying: snapshot.isValidating)
+        case .idle:
+            return .notStarted
+        }
+    }
+
+    /// Build 2: stage 1's state — drives only the upgrade
+    /// progress line while renders run at Draft quality.
+    private static func stage1State(from snapshot: DownloadSnapshot, tier: PlannerTier) -> LadderReducer.SourceState {
+        if tier == .int8 { return .notStarted }
+        if snapshot.stage1Settled { return .complete }
+        switch snapshot.status {
+        case .complete:
+            return .complete
+        case .failed(let why):
+            return .failed(why)
+        case .insufficientSpace(let needed, let available):
+            return .failed("needs \(formatBytes(needed)) free, only \(formatBytes(available)) available")
+        case .downloading, .paused:
+            let total = snapshot.stage1BytesTotal
+            let done = snapshot.stage1BytesDownloaded
+            return .active(
+                fraction: total > 0 ? Double(done) / Double(total) : 0,
+                downloaded: done,
+                total: total,
+                rate: snapshot.status == .downloading && snapshot.liveBytesPerSecond > 0
+                    ? snapshot.liveBytesPerSecond : nil,
+                verifying: snapshot.isValidating)
         case .idle:
             return ModelBundles.isTierReady(tier) ? .complete : .notStarted
         }
@@ -411,8 +496,10 @@ final class SketchViewModel: ObservableObject {
         guard ladder.fullSongUnlocked, !isRendering, !isWritingLyrics else { return }
         // Disk-truth recheck immediately before the run (the
         // Build 24 lesson): never trust a state claim over the
-        // catalogue + markers on disk.
-        guard ModelBundles.isTierReady(tier) else {
+        // catalogue + markers on disk. Build 2: the recheck
+        // resolves the render QUALITY from disk — Full when the
+        // full set is in, Draft when only stage 0 is.
+        guard let quality = ModelBundles.renderQuality(for: tier) else {
             actionError = "The music models are not all on disk yet — check the Models tab."
             refreshLadder()
             return
@@ -457,6 +544,7 @@ final class SketchViewModel: ObservableObject {
                     request,
                     bundlesDirectory: ModelBundles.modelsDirectory,
                     tier: tier,
+                    quality: quality,
                     outputURL: outputURL,
                     cancellation: flag,
                     progress: { [weak self] beat in
@@ -487,6 +575,7 @@ final class SketchViewModel: ObservableObject {
                 var updated = sketch
                 updated.fullSongFile = songFile
                 updated.fullSongState = .rendered
+                updated.fullSongQuality = quality.rawValue
                 store.update(updated)
                 sketches = store.all()
                 isRendering = false
@@ -502,7 +591,7 @@ final class SketchViewModel: ObservableObject {
                     thermalBefore: thermalBefore,
                     outcome: "completed",
                     outputFileName: songFile,
-                    notes: "Rung 2 neural render · \(output.metadataSummary)",
+                    notes: "Rung 2 neural render (\(quality.label) quality) · \(output.metadataSummary)",
                     peakMB: sampler.peakMB,
                     lastStage: stagePeaks.lastStage,
                     stagePeakMB: stagePeaks.peaks,
@@ -783,6 +872,61 @@ final class SketchViewModel: ObservableObject {
     /// with the download plan and take over the displays).
     static func bundleSizeBytes(for tier: PlannerTier) -> Int64 {
         Int64(ModelBundles.repos(for: tier).reduce(0) { $0 + $1.approxMegabytes } * 1_000_000)
+    }
+
+    /// Build 2: stage 0's approximate size — the bytes between a
+    /// fresh install and the first full-song render.
+    static func stage0SizeBytes(for tier: PlannerTier) -> Int64 {
+        Int64(ModelBundles.stage0Repos(for: tier).reduce(0) { $0 + $1.approxMegabytes } * 1_000_000)
+    }
+
+    /// Build 2: stage 1's approximate size (the Full upgrade).
+    static func stage1SizeBytes(for tier: PlannerTier) -> Int64 {
+        Int64(ModelBundles.stage1Repos(for: tier).reduce(0) { $0 + $1.approxMegabytes } * 1_000_000)
+    }
+
+    // MARK: Build 2 — draft reclaim
+
+    /// The draft set's on-disk bytes, offered for reclaim in
+    /// Models once the full set is in (the draft is then
+    /// redundant). 0 whenever reclaim must not be offered —
+    /// above all while the draft is the only render set.
+    var draftReclaimableBytes: Int64 {
+        guard tier == .int4, ModelBundles.isTierReady(tier) else { return 0 }
+        return ModelBundles.draftDiTRepos(for: tier).reduce(0) {
+            $0 + ModelCleanup.folderSize(at: ModelBundles.repoDirectory($1))
+        }
+    }
+
+    /// Deletes the draft folders (user action in Models only —
+    /// never automatic), records the reclaim in the cleanup log
+    /// like every other removal, and prunes the plan so no scan
+    /// tries to bring the folders back.
+    func reclaimDraftSet() {
+        guard tier == .int4, ModelBundles.isTierReady(tier) else { return }
+        var removed: [CleanupRemovedFolder] = []
+        for repo in ModelBundles.draftDiTRepos(for: tier) {
+            let url = ModelBundles.repoDirectory(repo)
+            guard FileManager.default.fileExists(atPath: url.path) else { continue }
+            let bytes = ModelCleanup.folderSize(at: url)
+            do {
+                try FileManager.default.removeItem(at: url)
+                removed.append(CleanupRemovedFolder(name: repo.folderName, bytes: bytes))
+            } catch {
+                continue
+            }
+        }
+        if !removed.isEmpty {
+            CleanupDiagnostics.record(
+                CleanupRecord(
+                    date: ISO8601DateFormatter().string(from: Date()),
+                    tier: tier.rawValue,
+                    removed: removed),
+                documentsDirectory: documentsDirectory)
+        }
+        ModelDownloader.shared.prunePlan(tier: tier)
+        refreshLadder()
+        refreshFreeSpace()
     }
 
     static func formatBytes(_ bytes: Int64) -> String {

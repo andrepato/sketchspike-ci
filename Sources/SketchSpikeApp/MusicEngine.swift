@@ -150,14 +150,49 @@ enum PlannerTier: String, Sendable, CaseIterable, Identifiable {
     static let ditDecoderRepoID = "andrepato/ACE-Step-1.5-turbo-dit-4bit-decoder"
 
     /// Every DiT repo this tier's catalogue carries, in download
-    /// order: one whole bundle (int8) or the two split halves
-    /// (int4). The catalogue (`ModelBundles.repos`) is built from
-    /// this — never from `turboRepoID` alone.
+    /// order: one whole bundle (int8) or the split halves (int4).
+    /// The catalogue (`ModelBundles.repos`) is built from this —
+    /// never from `turboRepoID` alone.
+    ///
+    /// Build 2 (staged zero-wait): the int4 order is STAGE order —
+    /// the 2-bit draft halves first (stage 0, the render unlock
+    /// point), then the 4-bit full halves (stage 1, the background
+    /// upgrade). The downloader works the plan in catalogue order,
+    /// so this ordering IS the staging.
     var ditRepoIDs: [String] {
         switch self {
         case .int8: return [turboRepoID]
-        case .int4: return [Self.ditConditionsRepoID, Self.ditDecoderRepoID]
+        case .int4: return [
+            Self.ditDraftConditionsRepoID, Self.ditDraftDecoderRepoID,
+            Self.ditConditionsRepoID, Self.ditDecoderRepoID]
         }
+    }
+
+    // MARK: Build 2 — the 2-bit draft DiT (int4 stage 0)
+
+    /// The draft halves: the same bf16 source as the 4-bit set,
+    /// quantised at 2-bit affine (group 64) over BOTH quantisation
+    /// rules (decoder layers + conditions encoder/detokenizer —
+    /// `dit-2bit/quantize_draft.py`), produced after Experiment
+    /// 01 found the precision floor below Q2_K and gated by an
+    /// MLX render of the Exp 01 fixture (see BUILD-1-RECORD.md,
+    /// Build 2 section). The draft set renders at DRAFT quality;
+    /// the 4-bit set replaces it as the render set when it lands.
+    static let ditDraftConditionsRepoID = "andrepato/ACE-Step-1.5-turbo-dit-2bit-conditions"
+    static let ditDraftDecoderRepoID = "andrepato/ACE-Step-1.5-turbo-dit-2bit-decoder"
+
+    /// The engine ask for the draft set: 2 bits, validated by the
+    /// pipeline against both halves' config blocks (the conditions
+    /// loader honours its block since the Build 2 engine patch).
+    static let draftDitBits = 2
+
+    var ditDraftConditionsFolderName: String {
+        Self.ditDraftConditionsRepoID.split(separator: "/").last.map(String.init)
+            ?? Self.ditDraftConditionsRepoID
+    }
+    var ditDraftDecoderFolderName: String {
+        Self.ditDraftDecoderRepoID.split(separator: "/").last.map(String.init)
+            ?? Self.ditDraftDecoderRepoID
     }
 
     /// Split folder names, derived by the downloader's rule
@@ -436,6 +471,7 @@ protocol MusicEngine: Sendable {
         _ request: GenerationRequest,
         bundlesDirectory: URL,
         tier: PlannerTier,
+        quality: RenderQuality,
         outputURL: URL,
         cancellation: CancellationFlag,
         progress: @escaping @Sendable (EngineProgress) -> Void

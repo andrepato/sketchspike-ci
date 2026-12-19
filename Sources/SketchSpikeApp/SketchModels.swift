@@ -23,6 +23,12 @@ struct Sketch: Identifiable, Codable, Sendable, Equatable {
     var sketchAudioFile: String
     var fullSongFile: String?
     var fullSongState: FullSongState
+    /// Build 2: the quality the current full song was rendered
+    /// at ("draft" / "full"), stamped at render time. Nil for
+    /// songs rendered by Build 1 (they were all Full) and while
+    /// no song exists. Optional + defaulted so Build 1's
+    /// sketches.json decodes unchanged.
+    var fullSongQuality: String? = nil
     var kept: Bool = false
 
     enum LyricsSource: String, Codable, Sendable {
@@ -168,6 +174,10 @@ struct RungStatus: Equatable, Sendable {
     var totalBytes: Int64
     /// Live rate, bytes/second, when known.
     var rateBytesPerSecond: Double?
+    /// Build 2: for the full-song rung, the quality a render
+    /// will use while the rung is ready (Draft at stage 0, Full
+    /// at stage 1). Nil for other rungs and while locked.
+    var quality: RenderQuality? = nil
 
     var isReady: Bool { phase == .ready }
 
@@ -191,9 +201,16 @@ struct RungStatus: Equatable, Sendable {
 struct LadderState: Equatable, Sendable {
     var lyrics: RungStatus
     var fullSong: RungStatus
+    /// Build 2: while renders run at Draft quality, the stage-1
+    /// (Full set) download's own progress — shown as the upgrade
+    /// in flight, never as a lock. Nil when there is no upgrade
+    /// pending (locked, already Full, or the single-set tier).
+    var fullSetUpgrade: RungStatus? = nil
 
     var lyricsUnlocked: Bool { lyrics.isReady }
     var fullSongUnlocked: Bool { fullSong.isReady }
+    /// The quality the next full-song render will use.
+    var renderQuality: RenderQuality? { fullSong.quality }
 
     static let initial = LadderState(
         lyrics: RungStatus(phase: .waitingForFirstSketch, fraction: 0, bytesDownloaded: 0, totalBytes: 0, rateBytesPerSecond: nil),
@@ -224,6 +241,42 @@ enum LadderReducer {
         LadderState(
             lyrics: rung(deliveryStarted: deliveryStarted, source: gemma),
             fullSong: rung(deliveryStarted: deliveryStarted, source: bundles))
+    }
+
+    /// Build 2 (staged): the full-song rung resolves from the
+    /// STAGE states and the disk-truth quality. The rung unlocks
+    /// the moment stage 0 is complete (quality .draft) and stays
+    /// unlocked through the stage-1 upgrade (quality .full when
+    /// it lands); while locked, its progress is stage 0's — the
+    /// bytes that stand between the user and the first render.
+    /// `stage1` drives only the upgrade progress line.
+    static func resolve(
+        deliveryStarted: Bool,
+        gemma: SourceState,
+        stage0: SourceState,
+        stage1: SourceState,
+        quality: RenderQuality?
+    ) -> LadderState {
+        var fullSong: RungStatus
+        if let quality {
+            fullSong = RungStatus(
+                phase: .ready, fraction: 1, bytesDownloaded: 0, totalBytes: 0,
+                rateBytesPerSecond: nil, quality: quality)
+        } else {
+            fullSong = rung(deliveryStarted: deliveryStarted, source: stage0)
+        }
+        var upgrade: RungStatus? = nil
+        if quality == .draft {
+            let candidate = rung(deliveryStarted: deliveryStarted, source: stage1)
+            // A complete stage 1 would have flipped the quality
+            // to .full (disk truth) — a .ready here can only be a
+            // beat of lag between the two reads; don't show it.
+            if candidate.phase != .ready { upgrade = candidate }
+        }
+        return LadderState(
+            lyrics: rung(deliveryStarted: deliveryStarted, source: gemma),
+            fullSong: fullSong,
+            fullSetUpgrade: upgrade)
     }
 
     private static func rung(deliveryStarted: Bool, source: SourceState) -> RungStatus {

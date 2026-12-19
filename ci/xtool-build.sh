@@ -26,6 +26,19 @@
 
 set -uo pipefail
 
+# --- Build 2 draft gate -------------------------------------------------
+# When ci/RUN-DRAFT-GATE is committed, the MLX 2-bit gate render
+# runs BEFORE the app build and fails the whole run if the
+# engine cannot render the Exp 01 fixture at draft quality (see
+# ci/draft-gate.sh). Its outputs (gate-out/) are copied into the
+# dSYM artifact directory at the end of this script so they ride
+# the workflow's artifact out of CI. Ordinary builds (no
+# marker) skip all of it.
+if [ -f ci/RUN-DRAFT-GATE ]; then
+    echo "[xtool-build] RUN-DRAFT-GATE present — running the draft gate first"
+    bash ci/draft-gate.sh || { echo "[xtool-build] ERROR: draft gate failed"; exit 1; }
+fi
+
 MARKER=".xtool-placeholder"
 MAX_ATTEMPTS=6
 LOG_DIR=".build/xtool-wrapper-logs"
@@ -218,5 +231,13 @@ if [ "$(uname)" = "Darwin" ]; then
     [ "${UNITS:-0}" -gt 0 ] \
         || fail "dSYM contains no compile units — empty shell"
     note "dSYM OK: uuid $DSYM_UUID, $UNITS compile units, $(du -sh "$DSYM_DIR" | cut -f1)"
+    # Build 2: the draft gate's outputs ride the artifact inside
+    # the dSYM directory (the workflow uploads the dSYM whole;
+    # the .app itself stays clean).
+    if [ -d gate-out ]; then
+        mkdir -p "$DSYM_DIR/gate"
+        cp gate-out/* "$DSYM_DIR/gate/"
+        note "draft gate outputs staged in $DSYM_DIR/gate: $(ls gate-out)"
+    fi
 fi
 note "done; $(wc -l < "$SEEN_FILE" | tr -d ' ') bundle name(s) needed stubs"

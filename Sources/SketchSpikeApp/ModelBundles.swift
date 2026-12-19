@@ -36,6 +36,9 @@ struct BundleRepo: Sendable, Equatable {
     var displayName: String {
         // Build 29: the split halves are labelled as halves — both
         // contain "turbo", so these cases precede the generic one.
+        // Build 2: the draft halves are labelled as the draft set.
+        if repoID.contains("turbo-dit-2bit-conditions") { return "Draft model (conditions)" }
+        if repoID.contains("turbo-dit-2bit-decoder") { return "Draft model (decoder)" }
         if repoID.contains("turbo-dit-4bit-conditions") { return "Turbo model (conditions)" }
         if repoID.contains("turbo-dit-4bit-decoder") { return "Turbo model (decoder)" }
         if repoID.contains("turbo") { return "Turbo model" }
@@ -71,13 +74,35 @@ enum ModelBundles {
             // 1,325,804,056 B, config.json carries NO quantization
             // block — bf16, loaded as gated).
             return "a79448e90aac930467b2626d694f18d7eef73d64"
+        case "andrepato/ACE-Step-1.5-turbo-dit-2bit-conditions":
+            // Build 2: the conditions half of the 2-bit draft DiT
+            // (stage 0), uploaded 2026-12-19 via the
+            // custom.huggingface connector; blobs verified live
+            // against the staged half at this revision
+            // (model.safetensors 226,714,257 B).
+            return "2028da52257c3b164623fabf4b88b965b3381a41"
+        case "andrepato/ACE-Step-1.5-turbo-dit-2bit-decoder":
+            // Build 2: the decoder half of the 2-bit draft DiT
+            // (stage 0), uploaded 2026-12-19 via the
+            // custom.huggingface connector; blobs verified live
+            // against the staged half at this revision
+            // (model.safetensors 602,996,667 B).
+            return "6b78cd3b280a43722125846c9d38c4d222b51007"
         case "andrepato/ACE-Step-1.5-turbo-dit-4bit-conditions":
             // Build 29: the conditions half of the split 4-bit DiT,
             // uploaded 2026-12-17 via the custom.huggingface
             // connector; blobs verified live against the staged
             // bundle at this revision (model.safetensors
             // 1,426,833,681 B, sha256 d1066ad8…a622fd).
-            return "31d2bb44442cf00a43563143280852c7b97c3187"
+            // Build 2: NEW REVISION — config.json only: the
+            // `quantization` block the Build 29 split copied from
+            // the decoder's config is stripped (the conditions
+            // tensors are bf16 passthrough; since the Build 2
+            // engine patch the conditions loader honours a config
+            // block, and this one would break loading). The
+            // model.safetensors blob is byte-identical (sha256
+            // d1066ad8…a622fd, verified live at this revision).
+            return "ef262d32d7f1ab88de65fcd1507995beacc8d8a8"
         case "andrepato/ACE-Step-1.5-turbo-dit-4bit-decoder":
             // Build 29: the decoder half of the split 4-bit DiT,
             // uploaded 2026-12-17 via the custom.huggingface
@@ -120,6 +145,8 @@ enum ModelBundles {
     /// progress uses the HF blobs API, never these).
     private static func approxMegabytes(forDiTRepo repoID: String, tier: PlannerTier) -> Double {
         switch repoID {
+        case PlannerTier.ditDraftConditionsRepoID: return 231
+        case PlannerTier.ditDraftDecoderRepoID: return 603
         case PlannerTier.ditConditionsRepoID: return 1_427
         case PlannerTier.ditDecoderRepoID: return 980
         default: return tier == .int8 ? 4_500 : 2_617
@@ -153,8 +180,17 @@ enum ModelBundles {
         )
     }
 
+    /// The FULL render set is on disk: the tier's full-quality
+    /// DiT plus the shared bundles (planner, text encoder, VAE).
+    ///
+    /// Build 2 semantics change: through Build 1 this read "every
+    /// catalogue repo downloaded". With the staged catalogue the
+    /// draft halves are also catalogue repos, but they are NOT
+    /// part of the full set — a user who reclaimed the draft
+    /// after the upgrade must not read as not-ready. (The draft
+    /// set has its own verdict, `isDraftReady`.)
     static func isTierReady(_ tier: PlannerTier) -> Bool {
-        repos(for: tier).allSatisfy(isDownloaded)
+        fullRenderRepos(for: tier).allSatisfy(isDownloaded)
     }
 
     /// Build 24: true when a persisted download plan's repo set
@@ -172,6 +208,177 @@ enum ModelBundles {
     /// whatever its file counts say.
     static func planCoversCatalogue(plannedRepoIDs: [String], for tier: PlannerTier) -> Bool {
         repos(for: tier).allSatisfy { plannedRepoIDs.contains($0.repoID) }
+    }
+}
+
+// MARK: - Build 2: staged delivery (draft unlock, full upgrade)
+
+/// The quality a full-song render will use — and the quality a
+/// rendered song was produced at. Shown honestly in the UI
+/// (Create + Models); never inferred silently.
+enum RenderQuality: String, Sendable, Equatable {
+    /// The 2-bit draft DiT (stage 0).
+    case draft
+    /// The tier's full set (4-bit split on phone, bf16 on iPad).
+    case full
+
+    var label: String {
+        switch self {
+        case .draft: return "Draft"
+        case .full: return "Full"
+        }
+    }
+}
+
+extension ModelBundles {
+    /// The draft DiT repos (int4 only; the int8 tier has no
+    /// draft stage — its single set is the full set).
+    static func draftDiTRepos(for tier: PlannerTier) -> [BundleRepo] {
+        guard tier == .int4 else { return [] }
+        return [
+            BundleRepo(repoID: PlannerTier.ditDraftConditionsRepoID,
+                       approxMegabytes: approxMegabytes(
+                           forDiTRepo: PlannerTier.ditDraftConditionsRepoID, tier: tier)),
+            BundleRepo(repoID: PlannerTier.ditDraftDecoderRepoID,
+                       approxMegabytes: approxMegabytes(
+                           forDiTRepo: PlannerTier.ditDraftDecoderRepoID, tier: tier)),
+        ]
+    }
+
+    /// The full-quality DiT repos: int4's 4-bit split halves,
+    /// int8's whole bf16 turbo.
+    static func fullDiTRepos(for tier: PlannerTier) -> [BundleRepo] {
+        switch tier {
+        case .int8:
+            return [BundleRepo(repoID: tier.turboRepoID,
+                               approxMegabytes: approxMegabytes(
+                                   forDiTRepo: tier.turboRepoID, tier: tier))]
+        case .int4:
+            return [
+                BundleRepo(repoID: PlannerTier.ditConditionsRepoID,
+                           approxMegabytes: approxMegabytes(
+                               forDiTRepo: PlannerTier.ditConditionsRepoID, tier: tier)),
+                BundleRepo(repoID: PlannerTier.ditDecoderRepoID,
+                           approxMegabytes: approxMegabytes(
+                               forDiTRepo: PlannerTier.ditDecoderRepoID, tier: tier)),
+            ]
+        }
+    }
+
+    /// The bundles both stages share: planner, text encoder, VAE
+    /// (catalogue order — they download inside stage 0).
+    static func sharedRepos(for tier: PlannerTier) -> [BundleRepo] {
+        repos(for: tier).filter { repo in
+            !draftDiTRepos(for: tier).contains(repo)
+                && !fullDiTRepos(for: tier).contains(repo)
+        }
+    }
+
+    /// Stage 0's repo set, in download order: the draft DiT plus
+    /// the shared bundles. Empty for int8 (no draft stage).
+    static func stage0Repos(for tier: PlannerTier) -> [BundleRepo] {
+        let draft = draftDiTRepos(for: tier)
+        guard !draft.isEmpty else { return [] }
+        return draft + sharedRepos(for: tier)
+    }
+
+    /// Stage 1's repo set: the full DiT (the upgrade). For int8
+    /// this is the whole catalogue — its only stage.
+    static func stage1Repos(for tier: PlannerTier) -> [BundleRepo] {
+        tier == .int4 ? fullDiTRepos(for: tier) : repos(for: tier)
+    }
+
+    /// Every repo a FULL-quality render needs (full DiT + shared).
+    static func fullRenderRepos(for tier: PlannerTier) -> [BundleRepo] {
+        fullDiTRepos(for: tier) + sharedRepos(for: tier)
+    }
+
+    /// Every repo a DRAFT-quality render needs (stage 0's set).
+    static func draftRenderRepos(for tier: PlannerTier) -> [BundleRepo] {
+        stage0Repos(for: tier)
+    }
+
+    /// Stage 0 is on disk and verified (the `.complete` markers
+    /// are written only after hash validation — ModelDownloader).
+    static func isDraftReady(_ tier: PlannerTier) -> Bool {
+        let repos = draftRenderRepos(for: tier)
+        return !repos.isEmpty && repos.allSatisfy(isDownloaded)
+    }
+
+    /// The quality the next render will use, from DISK truth:
+    /// Full when the full set is in, Draft when only stage 0 is,
+    /// nil while renders are still locked. Full wins whenever
+    /// both sets are present.
+    static func renderQuality(for tier: PlannerTier) -> RenderQuality? {
+        if isTierReady(tier) { return .full }
+        if isDraftReady(tier) { return .draft }
+        return nil
+    }
+
+    /// True when the plan's full-DiT entries are present and
+    /// every file is complete with no hash outstanding — the
+    /// condition under which the draft set is redundant IN THE
+    /// PLAN (the upgrader rule: a device that already holds the
+    /// full set never downloads the draft).
+    static func planFullDiTComplete(_ plan: TierDownloadState, for tier: PlannerTier) -> Bool {
+        let full = fullDiTRepos(for: tier)
+        guard !full.isEmpty else { return false }
+        return full.allSatisfy { repo in
+            guard let state = plan.repos.first(where: { $0.repoID == repo.repoID })
+            else { return false }
+            return !state.files.isEmpty
+                && state.files.allSatisfy { $0.completed && !$0.landedPendingValidation }
+        }
+    }
+
+    /// Stage-aware completeness: every catalogue repo is either
+    /// present in the plan with all files complete (no hash
+    /// outstanding), or it is a DRAFT repo made redundant by a
+    /// complete full DiT in the same plan. This is the verdict
+    /// the downloader's finish gate uses — strict coverage
+    /// (`planCoversCatalogue`) would never settle for an
+    /// upgrader whose plan legitimately omits the draft.
+    static func planIsSettled(_ plan: TierDownloadState, for tier: PlannerTier) -> Bool {
+        let draftIDs = Set(draftDiTRepos(for: tier).map(\.repoID))
+        let fullComplete = planFullDiTComplete(plan, for: tier)
+        return repos(for: tier).allSatisfy { repo in
+            if draftIDs.contains(repo.repoID), fullComplete { return true }
+            guard let state = plan.repos.first(where: { $0.repoID == repo.repoID })
+            else { return false }
+            return !state.files.isEmpty
+                && state.files.allSatisfy { $0.completed && !$0.landedPendingValidation }
+        }
+    }
+
+    /// Bytes still to fetch for the ACTIVE stage only — stage 0
+    /// until it settles, then stage 1. The space gate budgets
+    /// this, never the whole resident total: a phone with room
+    /// for stage 0 alone must be allowed to start (and to keep
+    /// its draft unlock) even when stage 1 does not fit yet.
+    static func remainingBytesForActiveStage(
+        in plan: TierDownloadState, for tier: PlannerTier
+    ) -> Int64 {
+        func remaining(_ repos: [BundleRepo]) -> Int64 {
+            var total: Int64 = 0
+            for repo in repos {
+                guard let state = plan.repos.first(where: { $0.repoID == repo.repoID })
+                else { continue }
+                for file in state.files where !file.completed && file.size > 0 {
+                    total += max(0, file.size - file.bytesDownloaded)
+                }
+            }
+            return total
+        }
+        if tier == .int4 {
+            let stage0 = remaining(stage0Repos(for: tier))
+            if stage0 > 0 { return stage0 }
+            // Stage 0 settled in the plan — unless the draft was
+            // skipped because the full set is already complete, in
+            // which case there is nothing left at all.
+            if planFullDiTComplete(plan, for: tier) { return 0 }
+            return remaining(stage1Repos(for: tier))
+        }
+        return remaining(repos(for: tier))
     }
 }
 
@@ -332,6 +539,17 @@ extension ModelBundles {
         let catalogue = Set(repos(for: tier).map(\.repoID))
         var reconciled = plan
         reconciled.repos = plan.repos.filter { catalogue.contains($0.repoID) }
+        // Build 2 (the upgrader rule): when the plan's full DiT
+        // is already complete, the draft entries are dropped —
+        // a Build 1 device upgrading to Build 2 holds the full
+        // set, and the draft must never be downloaded for it
+        // (≈0.83 GB on a storage-tight phone, for nothing). The
+        // drop is plan-only: draft folders on disk are untouched
+        // (the user's reclaim in Models is the only deletion).
+        if planFullDiTComplete(reconciled, for: tier) {
+            let draftIDs = Set(draftDiTRepos(for: tier).map(\.repoID))
+            reconciled.repos.removeAll { draftIDs.contains($0.repoID) }
+        }
         return reconciled
     }
 
@@ -344,7 +562,13 @@ extension ModelBundles {
     static func nextIncompleteFile(
         in plan: TierDownloadState, for tier: PlannerTier
     ) -> (repoID: String, fileName: String)? {
+        // Build 2: belt-and-braces draft skip — even in a plan
+        // reconciliation has not pruned yet, a complete full DiT
+        // makes the draft's incomplete files unbeginnable.
+        let skipDraft = planFullDiTComplete(plan, for: tier)
+        let draftIDs = Set(draftDiTRepos(for: tier).map(\.repoID))
         for repo in repos(for: tier) {
+            if skipDraft && draftIDs.contains(repo.repoID) { continue }
             guard let repoState = plan.repos.first(where: { $0.repoID == repo.repoID })
             else { continue }
             if let file = repoState.files.first(where: {

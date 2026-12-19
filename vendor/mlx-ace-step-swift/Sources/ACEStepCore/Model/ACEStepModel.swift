@@ -133,13 +133,40 @@ public final class ACEStepConditionsModel: Module {
         return detokenizer(tokenizer.quantizer.output(fromIndices: ids, dtype: dtype))
     }
 
+    /// SketchSpike Build 2: the draft tier's conditions half ships
+    /// pre-quantised too (the staged zero-wait stage-0 set), so its
+    /// encoder / detokenizer Linears are replaced by
+    /// `QuantizedLinear`s FIRST, from the config's quantization
+    /// block — the `ACEStepDecoderModel.load` pattern, rooted at
+    /// this tree. The predicate covers every Linear under
+    /// `encoder.` / `detokenizer.` EXCEPT `encoder.text_projector`:
+    /// this tree's `dtype` anchor reads that Linear's weight dtype,
+    /// and a QuantizedLinear's packed uint32 weight would poison
+    /// it. The offline quantiser (`dit-2bit/quantize_draft.py`,
+    /// Rule B) selects exactly the same set at the safetensors
+    /// level; the FSQ quantizer's own projections
+    /// (`tokenizer.quantizer.*`) are outside both rules and pass
+    /// through, as do the norms, biases and special tokens.
+    public func quantizeConditions(groupSize: Int, bits: Int) {
+        quantize(model: self, groupSize: groupSize, bits: bits) { path, m in
+            m is Linear && path != "encoder.text_projector"
+                && (path.hasPrefix("encoder.") || path.hasPrefix("detokenizer."))
+        }
+    }
+
     /// Loads the conditions half (model.safetensors + config.json +
-    /// silence_latent.safetensors), mirroring `ACEStepModel.load`
-    /// minus the decoder quantisation (this half has no quantized
-    /// Linears — its tensors are the bundle's bf16 passthrough).
+    /// silence_latent.safetensors), mirroring `ACEStepModel.load`.
+    /// A half whose config carries NO quantization block (the full
+    /// set) loads as the bf16 passthrough it always was; a
+    /// pre-quantised half (the draft set) has its conditions
+    /// Linears built as `QuantizedLinear`s from the block first.
     public static func load(_ dir: URL, dtype: DType?) throws -> (ACEStepConditionsModel, MLXArray) {
         let c = try ConfigIO.load(ACEStepConfig.self, from: dir.appendingPathComponent("config.json"))
         let m = ACEStepConditionsModel(c)
+        if let q = c.quantization {
+            guard q.mode == nil || q.mode == "affine" else { throw ACEStepError.badConfig("quantization mode \(q.mode!) is not handled (affine only)") }
+            m.quantizeConditions(groupSize: q.group_size, bits: q.bits)
+        }
         let arrays = try WeightIO.load(dir.appendingPathComponent("model.safetensors"), dtype: dtype)
         try WeightIO.apply(arrays, to: m, component: dir.lastPathComponent)
         let sil = try WeightIO.load(dir.appendingPathComponent("silence_latent.safetensors"), dtype: nil)

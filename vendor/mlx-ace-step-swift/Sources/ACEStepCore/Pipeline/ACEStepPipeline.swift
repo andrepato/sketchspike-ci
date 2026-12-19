@@ -296,6 +296,18 @@ public final class ACEStepPipeline {
         if let q = ditConfig.quantization, let ditBits, ditBits != q.bits {
             throw ACEStepError.badConfig("DiT bundle \(ditConfigDir.lastPathComponent) is \(q.bits)-bit; \(ditBits)-bit was asked for")
         }
+        // SketchSpike Build 2: in split mode the CONDITIONSs half
+        // may also ship pre-quantised (the draft tier) — its loader
+        // builds QuantizedLinears from its own config's block, so
+        // the same contract applies WHEN the block is present. A
+        // conditions half without the block (the full set) is the
+        // bf16 passthrough and asks nothing.
+        if bundles.isSplitDiT, let condDir = bundles.turboConditions {
+            let condConfig = try ConfigIO.load(ACEStepConfig.self, from: condDir.appendingPathComponent("config.json"))
+            if let q = condConfig.quantization, let ditBits, ditBits != q.bits {
+                throw ACEStepError.badConfig("DiT conditions bundle \(condDir.lastPathComponent) is \(q.bits)-bit; \(ditBits)-bit was asked for")
+            }
+        }
     }
 
     // MARK: per-stage loaders / releases (Build 5)

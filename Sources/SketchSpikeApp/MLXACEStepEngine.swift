@@ -100,6 +100,7 @@ struct MLXACEStepEngine: MusicEngine {
         _ request: GenerationRequest,
         bundlesDirectory: URL,
         tier: PlannerTier,
+        quality: RenderQuality,
         outputURL: URL,
         cancellation: CancellationFlag,
         progress: @escaping @Sendable (EngineProgress) -> Void
@@ -144,15 +145,26 @@ struct MLXACEStepEngine: MusicEngine {
             // contracts instead); the iPad tier passes no split
             // URLs and its whole-bundle path is byte-for-byte the
             // one every iPad measurement used.
+            // Build 2: the render set is chosen by QUALITY. On
+            // the phone tier, .draft points the split URLs at the
+            // 2-bit draft halves and asks for 2 bits; .full is
+            // exactly the Build 1/29 behaviour (4-bit halves, ask
+            // 4). The iPad tier has one set — quality is always
+            // .full there and nothing changes.
+            let useDraft = tier == .int4 && quality == .draft
             let bundles = ACEStepBundles(
                 turbo: bundlesDirectory.appendingPathComponent(tier.turboFolderName),
                 planner: bundlesDirectory.appendingPathComponent(tier.plannerFolderName),
                 textEncoder: bundlesDirectory.appendingPathComponent("ACE-Step-1.5-text-encoder-bf16"),
                 vae: bundlesDirectory.appendingPathComponent("ACE-Step-1.5-vae-fp32"),
                 turboConditions: tier == .int4
-                    ? bundlesDirectory.appendingPathComponent(tier.ditConditionsFolderName) : nil,
+                    ? bundlesDirectory.appendingPathComponent(
+                        useDraft ? tier.ditDraftConditionsFolderName
+                                 : tier.ditConditionsFolderName) : nil,
                 turboDecoder: tier == .int4
-                    ? bundlesDirectory.appendingPathComponent(tier.ditDecoderFolderName) : nil
+                    ? bundlesDirectory.appendingPathComponent(
+                        useDraft ? tier.ditDraftDecoderFolderName
+                                 : tier.ditDecoderFolderName) : nil
             )
 
             // plannerBits matches the planner bundle for the tier;
@@ -165,11 +177,13 @@ struct MLXACEStepEngine: MusicEngine {
             // planner is now the bf16 0.6B lite bundle, loaded
             // exactly as gated, no contract and no at-load
             // quantisation (see PlannerTier.plannerBits).
+            // Build 2: a draft render asks for the draft halves'
+            // 2 bits instead (both halves' configs are validated).
             var pipe: ACEStepPipeline? = try ACEStepPipeline(
                 bundles: bundles,
                 dtype: .bfloat16,
                 plannerBits: tier.plannerBits,
-                ditBits: tier.ditBits
+                ditBits: useDraft ? PlannerTier.draftDitBits : tier.ditBits
             )
 
             var req = ACEStepRequest(

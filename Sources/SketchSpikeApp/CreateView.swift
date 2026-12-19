@@ -86,6 +86,14 @@ struct SketchCardView: View {
                 Text("\(sketch.style.displayName) · \(sketch.durationSeconds) s · \(sketch.lyricsSource == .gemma ? "AI lyrics" : "Template lyrics")")
                     .font(.caption)
                     .foregroundStyle(.secondary)
+                if sketch.fullSongFile != nil {
+                    // Build 2: the rendered song carries the
+                    // quality it was rendered at (Build 1 songs
+                    // predate the stamp — they were all Full).
+                    Text("Full song · \(sketch.fullSongQuality == "draft" ? "Draft" : "Full") quality")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                }
 
                 // Playback: sketch audio, or the rendered song
                 // when one exists.
@@ -229,9 +237,21 @@ struct SketchCardView: View {
             Button {
                 viewModel.renderFullSong(for: sketch)
             } label: {
-                Label("Render as full song", systemImage: "music.note")
+                Label("Render as full song · \(viewModel.ladder.renderQuality?.label ?? "Full") quality",
+                      systemImage: "music.note")
             }
             .disabled(viewModel.isRendering || viewModel.isWritingLyrics)
+            if viewModel.ladder.renderQuality == .draft {
+                Text("The draft music model is on device, so renders work now. The full-quality model is still downloading in the background — renders switch to Full quality when it lands.")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                if let upgrade = viewModel.ladder.fullSetUpgrade,
+                   upgrade.phase == .downloading || upgrade.phase == .verifying {
+                    Text("Full set: \(Int((upgrade.fraction * 100).rounded()))% downloaded")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                }
+            }
             Text("A neural performance of this style and lyric sheet — the sketch audio itself is not used as input.")
                 .font(.caption)
                 .foregroundStyle(.secondary)
@@ -239,7 +259,9 @@ struct SketchCardView: View {
             LadderProgressRow(
                 title: "Full-song render",
                 status: viewModel.ladder.fullSong,
-                sizeText: "Music models · \(SketchViewModel.formatBytes(SketchViewModel.bundleSizeBytes(for: viewModel.tier)))")
+                sizeText: viewModel.tier == .int4
+                    ? "Draft set (first render) · \(SketchViewModel.formatBytes(SketchViewModel.stage0SizeBytes(for: viewModel.tier)))"
+                    : "Music models · \(SketchViewModel.formatBytes(SketchViewModel.bundleSizeBytes(for: viewModel.tier)))")
         }
     }
 }

@@ -115,6 +115,19 @@ struct DownloadSnapshot: Sendable, Equatable {
     /// bytes/second; -1 while unmeasured.
     var sourceBytesPerSecond: Double = -1
 
+    // Build 2 (staged delivery): per-stage aggregates over the
+    // plan, so the ladder and Models can show stage 0 (the draft
+    // unlock) and stage 1 (the full upgrade) separately instead
+    // of one blended total. Stage 0 = draft DiT + shared bundles;
+    // stage 1 = the full DiT. On the int8 tier stage 0 is empty
+    // (no draft stage) and stage 1 is the whole set.
+    var stage0BytesDownloaded: Int64 = 0
+    var stage0BytesTotal: Int64 = 0
+    var stage0Settled: Bool = false
+    var stage1BytesDownloaded: Int64 = 0
+    var stage1BytesTotal: Int64 = 0
+    var stage1Settled: Bool = false
+
     /// True when the run stopped on an error (status carries why).
     var isFailed: Bool {
         if case .failed = status { return true }
@@ -1013,6 +1026,16 @@ final class ModelDownloader: NSObject, URLSessionDownloadDelegate, @unchecked Se
         }
     }
 
+    /// Build 2: public reconcile for the Models-tab draft
+    /// reclaim — after the user deletes the draft folders, the
+    /// plan drops their entries in the same session, so a later
+    /// repair scan never tries to validate (and re-download)
+    /// folders the user deliberately reclaimed.
+    func prunePlan(tier: PlannerTier) {
+        reconcilePlan(tier: tier)
+        emitSnapshot()
+    }
+
     /// Manual single-file repair (Build 4): the file behind the UI's
     /// Repair button after a generation load failure named it. The
     /// on-disk copy is deleted, its state reset (validation failure
@@ -1530,14 +1553,20 @@ final class ModelDownloader: NSObject, URLSessionDownloadDelegate, @unchecked Se
         return nil
     }
 
-    /// Bytes still to fetch for the tier. Call with lock held.
-    /// Build 30: the arithmetic is ModelBundles' pure
-    /// `remainingBytes` — summed over CATALOGUE repos only, so the
-    /// space gate can never again budget a retired repo's phantom
-    /// bytes (Build 29: 4.35 GB of work no run could start).
+    /// Bytes still to fetch for the tier's active stage. Call
+    /// with lock held. Build 30: the arithmetic is ModelBundles'
+    /// pure plan reads — summed over CATALOGUE repos only, so
+    /// the space gate can never again budget a retired repo's
+    /// phantom bytes (Build 29: 4.35 GB of work no run could
+    /// start). Build 2 narrows the sum to the active stage (see
+    /// the body).
     private func remainingBytesLocked(tier: PlannerTier) -> Int64 {
         guard let tierState = persisted.tiers[tier.rawValue] else { return 0 }
-        return ModelBundles.remainingBytes(in: tierState, for: tier)
+        // Build 2: the space gate budgets the ACTIVE STAGE only
+        // (stage 0 until it settles, then stage 1) — budgeting
+        // the whole staged catalogue would block stage 0 on
+        // exactly the storage-tight phones it exists for.
+        return ModelBundles.remainingBytesForActiveStage(in: tierState, for: tier)
     }
 
     /// Self-locking variant for callers that don't hold the lock.
@@ -1864,7 +1893,17 @@ final class ModelDownloader: NSObject, URLSessionDownloadDelegate, @unchecked Se
         // or replaces catalogue repos; without the prune a retired
         // entry would ride along in the plan forever.
         reconcilePlan(tier: tier)
+        // Build 2 (upgrader rule, disk-truth half): when the full
+        // DiT is already on disk and verified, the draft repos
+        // are never planned — reconciliation drops their plan
+        // entries, and this skip keeps the fetch loop from
+        // re-adding them. A Build 1 → Build 2 upgrader therefore
+        // downloads nothing for stage 0.
+        let fullDiTOnDisk = ModelBundles.fullDiTRepos(for: tier)
+            .allSatisfy(ModelBundles.isDownloaded)
+        let draftRepoIDs = Set(ModelBundles.draftDiTRepos(for: tier).map(\.repoID))
         for repo in ModelBundles.repos(for: tier) {
+            if fullDiTOnDisk && draftRepoIDs.contains(repo.repoID) { continue }
             let fetched: [FileDownloadState]
             do {
                 fetched = try await fetchFileList(repoID: repo.repoID, source: source)
@@ -2836,8 +2875,14 @@ final class ModelDownloader: NSObject, URLSessionDownloadDelegate, @unchecked Se
     /// old catalogue read as "complete" at launch.
     private func planIsCompleteLocked(tier: PlannerTier) -> Bool {
         guard let tierState = persisted.tiers[tier.rawValue] else { return false }
-        return ModelBundles.planCoversCatalogue(
-            plannedRepoIDs: tierState.repos.map(\.repoID), for: tier)
+        // Build 2: the settled verdict is stage-aware — a plan
+        // whose full DiT is complete is settled even when it
+        // legitimately omits the (redundant) draft repos, which
+        // strict catalogue coverage would never accept. (Build
+        // 24's coverage rule still guards the ordinary case:
+        // every non-draft catalogue repo must be present with
+        // all files complete, no hash outstanding.)
+        return ModelBundles.planIsSettled(tierState, for: tier)
     }
 
     /// Call with lock held.
@@ -2993,6 +3038,62 @@ final class ModelDownloader: NSObject, URLSessionDownloadDelegate, @unchecked Se
         snapshot.bytesDownloaded = downloaded
         snapshot.filesTotal = filesTotal
         snapshot.filesCompleted = filesCompleted
+        // Build 2: per-stage aggregates (same accounting as the
+        // totals above, partitioned by stage membership).
+        if let tier = PlannerTier(rawValue: tierRaw) {
+            let stage0IDs = Set(ModelBundles.stage0Repos(for: tier).map(\.repoID))
+            let stage1IDs = Set(ModelBundles.stage1Repos(for: tier).map(\.repoID))
+            var s0Total: Int64 = 0, s0Done: Int64 = 0
+            var s1Total: Int64 = 0, s1Done: Int64 = 0
+            var s0Settled = !stage0IDs.isEmpty
+            var s1Settled = !stage1IDs.isEmpty
+            // Every stage repo must be PRESENT in the plan for
+            // the stage to read settled — an absent repo (plan
+            // not built yet) is not a settled stage.
+            for repoID in stage0IDs
+            where !tierState.repos.contains(where: { $0.repoID == repoID }) {
+                s0Settled = false
+            }
+            for repoID in stage1IDs
+            where !tierState.repos.contains(where: { $0.repoID == repoID }) {
+                s1Settled = false
+            }
+            for repoState in tierState.repos {
+                let inS0 = stage0IDs.contains(repoState.repoID)
+                let inS1 = stage1IDs.contains(repoState.repoID)
+                if !inS0 && !inS1 { continue }
+                if repoState.files.isEmpty {
+                    if inS0 { s0Settled = false }
+                    if inS1 { s1Settled = false }
+                }
+                for file in repoState.files {
+                    let fileTotal = file.size > 0 ? file.size
+                        : (file.completed ? file.bytesDownloaded : 0)
+                    let fileDone = file.completed ? fileTotal
+                        : min(file.bytesDownloaded, fileTotal)
+                    if inS0 {
+                        s0Total += fileTotal; s0Done += fileDone
+                        if !file.completed || file.landedPendingValidation { s0Settled = false }
+                    }
+                    if inS1 {
+                        s1Total += fileTotal; s1Done += fileDone
+                        if !file.completed || file.landedPendingValidation { s1Settled = false }
+                    }
+                }
+            }
+            // A stage whose repos are absent from the plan is not
+            // settled — except stage 0 for an upgrader, whose
+            // draft entries reconciliation dropped BECAUSE the
+            // full set is complete; that case reads settled via
+            // stage 1 (and renderQuality reads disk truth anyway).
+            if ModelBundles.planFullDiTComplete(tierState, for: tier) { s0Settled = true }
+            snapshot.stage0BytesTotal = s0Total
+            snapshot.stage0BytesDownloaded = s0Done
+            snapshot.stage0Settled = s0Settled
+            snapshot.stage1BytesTotal = s1Total
+            snapshot.stage1BytesDownloaded = s1Done
+            snapshot.stage1Settled = s1Settled
+        }
         // Build 11 (P0.5 / review A4): the reported source is the
         // LIVE task's own host while a transfer is running — Build
         // 10 reported the race state, which could name a winner
