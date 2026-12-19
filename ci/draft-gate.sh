@@ -61,6 +61,17 @@ du -sh "$MODELS"/*
 echo "[draft-gate] building harness"
 (cd harness && swift build -c release 2>&1 | tail -5)
 
+# MLX loads default.metallib from the Cmlx resource bundle;
+# a bare CLI executable has no bundle of its own, so stage the
+# bundle (and the metallib itself) next to the binary — the
+# same staging the app build performs into the .app.
+CMLX_BUNDLE=$(find harness/.build -name "mlx-swift_Cmlx.bundle" -type d | head -1)
+test -d "$CMLX_BUNDLE" || { echo "[draft-gate] ERROR: mlx-swift_Cmlx.bundle not found"; exit 1; }
+cp -R "$CMLX_BUNDLE" harness/.build/release/
+METALLIB=$(find "$CMLX_BUNDLE" -name "default.metallib" | head -1)
+test -n "$METALLIB" && cp "$METALLIB" harness/.build/release/
+ls -la harness/.build/release/ | head
+
 echo "[draft-gate] rendering the Exp 01 fixture at draft quality (bits=2)"
 harness/.build/release/ace-harness "$MODELS" "$OUT/gate-render.wav" 2 \
     2>&1 | tee "$OUT/gate-render.log"
